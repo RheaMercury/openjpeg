@@ -2128,6 +2128,77 @@ static OPJ_BOOL opj_tcd_dwt_decode(opj_tcd_t *p_tcd)
 #endif
 
 #ifdef OPJ_TCD_MCT_DC_FUSED
+/* The fused irreversible MCT and DC level shift below, 8 samples at a time when the CPU has AVX2: the same */
+/* operations in the same order as its SSE loop, so bit exact with it. */
+#if defined(_MSC_VER) && defined(_M_X64) && !defined(_M_ARM64EC)
+#define OPJ_TCD_AVX2_MCT
+#include <intrin.h>
+#include <immintrin.h>
+static volatile int opj_tcd_avx2_cpu = 0;
+static OPJ_BOOL opj_tcd_avx2_ok(void)
+{
+    int cpu = opj_tcd_avx2_cpu;
+    if (!cpu) {
+        int regs[4];
+        __cpuid(regs, 1);
+        cpu = 2;
+        if ((regs[2] & (1 << 27)) && (regs[2] & (1 << 28)) &&
+                (_xgetbv(0) & 6) == 6) {
+            __cpuid(regs, 0);
+            if (regs[0] >= 7) {
+                __cpuidex(regs, 7, 0);
+                if (regs[1] & (1 << 5)) {
+                    cpu = 1;
+                }
+            }
+        }
+        opj_tcd_avx2_cpu = cpu;
+    }
+    return cpu == 1;
+}
+static __declspec(noinline) OPJ_SIZE_T opj_tcd_mct_dc_avx2(
+    OPJ_INT32** l_ptr, const float* l_lo, const float* l_hi,
+    const OPJ_INT32* l_shift, OPJ_SIZE_T n)
+{
+    OPJ_SIZE_T i;
+    __m256 vrv, vgu, vgv, vbu, vlo0, vlo1, vlo2, vhi0, vhi1, vhi2;
+    __m256i vsh0, vsh1, vsh2;
+    vrv = _mm256_set1_ps(1.402f);
+    vgu = _mm256_set1_ps(0.34413f);
+    vgv = _mm256_set1_ps(0.71414f);
+    vbu = _mm256_set1_ps(1.772f);
+    vlo0 = _mm256_set1_ps(l_lo[0]);
+    vlo1 = _mm256_set1_ps(l_lo[1]);
+    vlo2 = _mm256_set1_ps(l_lo[2]);
+    vhi0 = _mm256_set1_ps(l_hi[0]);
+    vhi1 = _mm256_set1_ps(l_hi[1]);
+    vhi2 = _mm256_set1_ps(l_hi[2]);
+    vsh0 = _mm256_set1_epi32(l_shift[0]);
+    vsh1 = _mm256_set1_epi32(l_shift[1]);
+    vsh2 = _mm256_set1_epi32(l_shift[2]);
+    for (i = 0; i + 8 <= n; i += 8) {
+        const __m256 vy = _mm256_loadu_ps((const OPJ_FLOAT32*)(l_ptr[0] + i));
+        const __m256 vu = _mm256_loadu_ps((const OPJ_FLOAT32*)(l_ptr[1] + i));
+        const __m256 vv = _mm256_loadu_ps((const OPJ_FLOAT32*)(l_ptr[2] + i));
+        __m256 vr = _mm256_add_ps(vy, _mm256_mul_ps(vv, vrv));
+        __m256 vg = _mm256_sub_ps(_mm256_sub_ps(vy, _mm256_mul_ps(vu, vgu)),
+                               _mm256_mul_ps(vv, vgv));
+        __m256 vb = _mm256_add_ps(vy, _mm256_mul_ps(vu, vbu));
+        vr = _mm256_min_ps(_mm256_max_ps(vr, vlo0), vhi0);
+        vg = _mm256_min_ps(_mm256_max_ps(vg, vlo1), vhi1);
+        vb = _mm256_min_ps(_mm256_max_ps(vb, vlo2), vhi2);
+        _mm256_storeu_si256((__m256i*)(l_ptr[0] + i),
+                         _mm256_add_epi32(_mm256_cvtps_epi32(vr), vsh0));
+        _mm256_storeu_si256((__m256i*)(l_ptr[1] + i),
+                         _mm256_add_epi32(_mm256_cvtps_epi32(vg), vsh1));
+        _mm256_storeu_si256((__m256i*)(l_ptr[2] + i),
+                         _mm256_add_epi32(_mm256_cvtps_epi32(vb), vsh2));
+    }
+    _mm256_zeroupper();
+    return i;
+}
+#endif
+
 /* The inverse irreversible MCT of opj_mct_decode_real() and the DC level */
 /* shift of opj_tcd_dc_level_shift_decode() of the first 3 components, in */
 /* one pass over the samples instead of two, when the latter has nothing */
@@ -2186,6 +2257,12 @@ static OPJ_BOOL opj_tcd_mct_dc_level_shift_decode_real(opj_tcd_t *p_tcd,
         l_ptr[c] = l_tile_comp->data;
     }
 
+#ifdef OPJ_TCD_AVX2_MCT
+    if (opj_tcd_avx2_ok()) {
+        i = opj_tcd_mct_dc_avx2(l_ptr, l_lo, l_hi, l_shift, n);
+    } else
+#endif
+    {
     vrv = _mm_set1_ps(1.402f);
     vgu = _mm_set1_ps(0.34413f);
     vgv = _mm_set1_ps(0.71414f);
@@ -2216,6 +2293,7 @@ static OPJ_BOOL opj_tcd_mct_dc_level_shift_decode_real(opj_tcd_t *p_tcd,
                          _mm_add_epi32(_mm_cvtps_epi32(vg), vsh1));
         _mm_storeu_si128((__m128i*)(l_ptr[2] + i),
                          _mm_add_epi32(_mm_cvtps_epi32(vb), vsh2));
+    }
     }
     /* the scalar code of both */
     for (; i < n; ++i) {

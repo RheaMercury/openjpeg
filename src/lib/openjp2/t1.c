@@ -66,6 +66,27 @@
 #endif
 
 #include "t1_luts.h"
+#if defined(_MSC_VER) && defined(_M_X64) && !defined(_M_ARM64EC)
+#define OPJ_T1_AVX_DEQUANT
+#include <intrin.h>
+#include <immintrin.h>
+static volatile int opj_t1_avx_cpu = 0;
+static OPJ_BOOL opj_t1_avx_ok(void)
+{
+    int cpu = opj_t1_avx_cpu;
+    if (!cpu) {
+        int regs[4];
+        __cpuid(regs, 1);
+        cpu = 2;
+        if ((regs[2] & (1 << 27)) && (regs[2] & (1 << 28)) &&
+                (_xgetbv(0) & 6) == 6) {
+            cpu = 1;
+        }
+        opj_t1_avx_cpu = cpu;
+    }
+    return cpu == 1;
+}
+#endif
 
 /** @defgroup T1 T1 - Implementation of the tier-1 coding */
 /*@{*/
@@ -1744,6 +1765,35 @@ static INLINE void opj_t1_prefetch_row(const void* row, OPJ_UINT32 n)
 }
 #endif
 
+/* The irreversible output of a whole code-block (int32 to float times the step size), 8 samples at a time, */
+/* when the CPU has AVX: the same products as the loop below. */
+#ifdef OPJ_T1_AVX_DEQUANT
+static __declspec(noinline) void opj_t1_dequant_97_avx(
+    const OPJ_INT32* OPJ_RESTRICT src, OPJ_FLOAT32* OPJ_RESTRICT dst,
+    OPJ_UINT32 w, OPJ_UINT32 h, OPJ_UINT32 stride, float step)
+{
+    OPJ_UINT32 y, x;
+    const __m256 factor = _mm256_set1_ps(step);
+    for (y = 0; y < h; ++y) {
+#ifdef OPJ_T1_PREFETCH_ROWS
+        if (y + OPJ_T1_PREFETCH_ROWS < h) {
+            opj_t1_prefetch_row(dst + OPJ_T1_PREFETCH_ROWS * (OPJ_SIZE_T)stride, w);
+        }
+#endif
+        for (x = 0; x + 8 <= w; x += 8) {
+            const __m256 v = _mm256_cvtepi32_ps(_mm256_loadu_si256((const __m256i*)(src + x)));
+            _mm256_storeu_ps(dst + x, _mm256_mul_ps(v, factor));
+        }
+        for (; x < w; ++x) {
+            dst[x] = (float)src[x] * step;
+        }
+        src += w;
+        dst += stride;
+    }
+    _mm256_zeroupper();
+}
+#endif
+
 static void opj_t1_clbl_decode_processor(void* user_data, opj_tls_t* tls)
 {
     opj_tcd_cblk_dec_t* cblk;
@@ -1990,6 +2040,11 @@ static void opj_t1_clbl_decode_processor(void* user_data, opj_tls_t* tls)
         const float stepsize = 0.5f * band->stepsize;
         OPJ_FLOAT32* OPJ_RESTRICT tiledp = (OPJ_FLOAT32*) &tilec->data[(OPJ_SIZE_T)y *
                                                          tile_w + (OPJ_SIZE_T)x];
+#ifdef OPJ_T1_AVX_DEQUANT
+        if (cblk_w >= 16 && opj_t1_avx_ok()) {
+            opj_t1_dequant_97_avx(datap, tiledp, cblk_w, cblk_h, tile_w, stepsize);
+        } else
+#endif
         for (j = 0; j < cblk_h; ++j) {
             OPJ_FLOAT32* OPJ_RESTRICT tiledp2 = tiledp;
 #ifdef OPJ_T1_PREFETCH_ROWS
