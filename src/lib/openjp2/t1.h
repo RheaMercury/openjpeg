@@ -207,6 +207,8 @@ typedef struct opj_t1 {
     OPJ_BYTE    *cblkdatabuffer;
     /* Maximum size available in cblkdatabuffer */
     OPJ_UINT32   cblkdatabuffersize;
+    /* State of the x86-64 assembly passes (opj_t1_scan_t), or NULL */
+    void        *scan;
 } opj_t1_t;
 
 /** @name Exported functions */

@@ -126,6 +126,10 @@ Reset the states of all the context of the coder/decoder
 */
 void opj_mqc_resetstates(opj_mqc_t *mqc);
 /**
+Return the state transitions of the decoder, see opj_mqc_t::dec_trans
+*/
+const OPJ_UINT32* opj_mqc_dec_transitions(void);
+/**
 Set the state of a particular context
 @param mqc MQC handle
 @param ctxno Number that identifies the context

@@ -40,6 +40,7 @@
 
 #define OPJ_SKIP_POISON
 #include "opj_includes.h"
+#include <stddef.h>
 
 #ifdef __SSE__
 #include <xmmintrin.h>
@@ -1603,7 +1604,9 @@ static OPJ_BOOL opj_t1_allocate_buffers(
 
     /* encoder uses tile buffer, so no need to allocate */
     {
-        OPJ_UINT32 datasize = w * h;
+        /* Whole stripes: opj_t1_scan_refpass_x64() reads and writes back all
+         * the rows of the last one */
+        OPJ_UINT32 datasize = w * ((h + 3U) & ~3U);
 
         if (datasize > t1->datasize) {
             opj_aligned_free(t1->data);
@@ -1724,6 +1727,10 @@ void opj_t1_destroy(opj_t1_t *p_t1)
 
     opj_free(p_t1->cblkdatabuffer);
 
+    if (p_t1->scan) {
+        opj_aligned_free(p_t1->scan);
+    }
+
     opj_free(p_t1);
 }
 
@@ -1817,8 +1824,9 @@ static void opj_t1_clbl_decode_processor(void* user_data, opj_tls_t* tls)
         cblk_w = (OPJ_UINT32)(cblk->x1 - cblk->x0);
         cblk_h = (OPJ_UINT32)(cblk->y1 - cblk->y0);
 
+        /* Whole stripes, as in opj_t1_allocate_buffers() */
         cblk->decoded_data = (OPJ_INT32*)opj_aligned_malloc(sizeof(OPJ_INT32) *
-                             cblk_w * cblk_h);
+                             cblk_w * ((cblk_h + 3U) & ~3U));
         if (cblk->decoded_data == NULL) {
             if (job->p_manager_mutex) {
                 opj_mutex_lock(job->p_manager_mutex);
@@ -1833,7 +1841,8 @@ static void opj_t1_clbl_decode_processor(void* user_data, opj_tls_t* tls)
             return;
         }
         /* Zero-init required */
-        memset(cblk->decoded_data, 0, sizeof(OPJ_INT32) * cblk_w * cblk_h);
+        memset(cblk->decoded_data, 0,
+               sizeof(OPJ_INT32) * cblk_w * ((cblk_h + 3U) & ~3U));
     } else if (cblk->decoded_data) {
         /* Not sure if that code path can happen, but better be */
         /* safe than sorry */
@@ -2193,6 +2202,219 @@ void opj_t1_decode_cblks(opj_tcd_t* tcd,
 }
 
 
+#ifdef OPJ_T1_DEC_X64_ASM
+
+/** State of the passes of t1_scan_x64.asm, see the offsets and the */
+/** comments there. Zeroed when allocated. */
+#define OPJ_T1_SCAN_WORDS (18 * 6)
+#define OPJ_T1_SCAN_STRIDE (66 * 4)
+typedef struct opj_t1_scan {
+    OPJ_UINT64 ctxs[20];
+    OPJ_UINT64 a;
+    OPJ_UINT64 c;
+    OPJ_INT64 ct;
+    const OPJ_BYTE *bp;
+    const OPJ_BYTE *limit;
+    OPJ_UINT64 qmask;
+    OPJ_INT32 *data;
+    OPJ_UINT64 row;
+    OPJ_INT32 half;
+    OPJ_UINT32 stripes;
+    OPJ_UINT32 sparse;
+    OPJ_UINT32 left;
+    OPJ_UINT16 *flagp;
+    OPJ_UINT64 *planep;
+    OPJ_UINT64 locals[6];
+    OPJ_UINT64 agg_qeval;
+    OPJ_UINT64 agg_reciprocal;
+    OPJ_UINT64 masks[24];
+    OPJ_UINT64 states[96];
+    OPJ_UINT64 unused[16];
+    OPJ_UINT32 offsets[64];
+    OPJ_BYTE lut_sc[256];
+    OPJ_BYTE lut_zc[256];
+    OPJ_UINT64 sig[OPJ_T1_SCAN_WORDS];
+    OPJ_UINT64 pi[OPJ_T1_SCAN_WORDS];
+    OPJ_UINT64 mu[OPJ_T1_SCAN_WORDS];
+    OPJ_UINT64 valid[OPJ_T1_SCAN_WORDS];
+    OPJ_UINT16 flags[18 * OPJ_T1_SCAN_STRIDE];
+    OPJ_UINT64 reciprocals[96];
+    struct {
+        OPJ_INT32 north, south;
+        OPJ_UINT64 add;
+    } ci[64];
+    /* what offsets, valid and lut_zc are for */
+    OPJ_UINT32 w, h;
+    const OPJ_BYTE *orient;
+} opj_t1_scan_t;
+
+typedef char opj_t1_scan_check_states[
+     (offsetof(opj_t1_scan_t, states) == 512 &&
+      offsetof(opj_t1_scan_t, agg_qeval) == 304 &&
+      offsetof(opj_t1_scan_t, sig) == 2176 &&
+      offsetof(opj_t1_scan_t, flags) == 5632 &&
+      offsetof(opj_t1_scan_t, reciprocals) == 15136 &&
+      offsetof(opj_t1_scan_t, ci) == 15904) ? 1 : -1];
+
+void opj_t1_scan_sigpass_x64(opj_t1_scan_t *s);
+void opj_t1_scan_refpass_x64(opj_t1_scan_t *s);
+void opj_t1_scan_clnpass_x64(opj_t1_scan_t *s);
+
+/** Whether the CPU and the OS have what t1_scan_x64.asm needs: */
+/** 0 not known yet, 1 yes, 2 no */
+static volatile int opj_t1_scan_cpu = 0;
+
+static OPJ_BOOL opj_t1_scan_cpu_ok(void)
+{
+    int cpu = opj_t1_scan_cpu;
+    if (cpu == 0) {
+        int regs[4];
+        cpu = 2;
+        __cpuid(regs, 0);
+        if (regs[0] >= 7) {
+            __cpuidex(regs, 7, 0);
+            /* EBX bit 3 BMI1, bit 5 AVX2, bit 8 BMI2 */
+            if ((regs[1] & 0x128) == 0x128) {
+                __cpuid(regs, (int)0x80000001);
+                /* ECX bit 5 LZCNT */
+                if ((regs[2] & (1 << 5)) && opj_t1_avx_ok()) {
+                    cpu = 1;
+                }
+            }
+        }
+        opj_t1_scan_cpu = cpu;
+    }
+    return cpu == 1;
+}
+
+static opj_t1_scan_t* opj_t1_scan_create(const OPJ_UINT32 *mqc_trans)
+{
+    static const OPJ_BYTE l_add[4] = { 0x32, 0x3A, 0x3A, 0x18 };
+    opj_mqc_t mqc;
+    OPJ_UINT32 i;
+    opj_t1_scan_t *s = (opj_t1_scan_t*)opj_aligned_32_malloc(sizeof(*s));
+    if (!s) {
+        return NULL;
+    }
+    memset(s, 0, sizeof(*s));
+    s->qmask = (OPJ_UINT64)0xFFFF << 48;
+    for (i = 0; i < 94; ++i) {
+        OPJ_UINT32 state;
+        opj_mqc_setstate(&mqc, 0, i & 1, (OPJ_INT32)(i >> 1));
+        state = mqc.dec_ctxs[0];
+        s->states[i] = ((OPJ_UINT64)opj_mqc_dec_state_qeval(state) << 48) |
+                       ((OPJ_UINT64)i << 32) |
+                       (opj_mqc_dec_state_mps(state) << 16) |
+                       ((mqc_trans[(state & 0xFF) + 1] & 0xFFU) >> 1 << 8) |
+                       ((mqc_trans[state & 0xFF] & 0xFFU) >> 1);
+        /* Rounded up, exact for dividends below 2^15. Not for a qeval of 1
+         * (one less), which then takes the general path */
+        s->reciprocals[i] = opj_mqc_dec_state_mps(state) ? 0 :
+                            opj_mqc_dec_state_qeval(state) == 1 ? 0x7FFFFFFF :
+                            0x7FFFFFFF / opj_mqc_dec_state_qeval(state) + 1;
+    }
+    for (i = 0; i < 64; ++i) {
+        s->ci[i].north = 2 * ((i & 3) == 0 ? 3 - OPJ_T1_SCAN_STRIDE : -1);
+        s->ci[i].south = 2 * ((i & 3) == 3 ? OPJ_T1_SCAN_STRIDE - 3 : 1);
+        s->ci[i].add = (OPJ_UINT64)l_add[i & 3] << i;
+    }
+    for (i = 0; i < 256; ++i) {
+        /* i: bits 0 to 3 significance of N, W, E, S, bits 4 to 7 signs */
+        const OPJ_UINT32 lu =
+            ((i & 0x01) ? T1_LUT_SIG_N : 0) | ((i & 0x02) ? T1_LUT_SIG_W : 0) |
+            ((i & 0x04) ? T1_LUT_SIG_E : 0) | ((i & 0x08) ? T1_LUT_SIG_S : 0) |
+            ((i & 0x10) ? T1_LUT_SGN_N : 0) | ((i & 0x20) ? T1_LUT_SGN_W : 0) |
+            ((i & 0x40) ? T1_LUT_SGN_E : 0) | ((i & 0x80) ? T1_LUT_SGN_S : 0);
+        s->lut_sc[i] = (OPJ_BYTE)((lut_ctxno_sc[lu] << 3) | lut_spb[lu]);
+    }
+    return s;
+}
+
+/** Prepares the state for a code-block of w x h samples, once the contexts of */
+/** mqc are initialized */
+static void opj_t1_scan_init(opj_t1_scan_t *s, const opj_mqc_t *mqc,
+                             OPJ_UINT32 w, OPJ_UINT32 h)
+{
+    OPJ_UINT32 i, j;
+    if (s->w != w || s->h != h) {
+        s->w = w;
+        s->h = h;
+        s->row = (OPJ_UINT64)w * 4;
+        s->stripes = (h + 3) >> 2;
+        s->sparse = (w & 15) != 0;
+        for (i = 0; i < 64; ++i) {
+            s->offsets[i] = ((i & 3) * w + (i >> 2)) * 4;
+        }
+        memset(s->valid, 0, sizeof(s->valid));
+        for (j = 0; j < s->stripes; ++j) {
+            const OPJ_UINT64 rows = (h - 4 * j >= 4) ? 0xF : (1U << (h & 3)) - 1;
+            for (i = 0; i < w; ++i) {
+                s->valid[(j + 1) * 6 + 1 + (i >> 4)] |= rows << (4 * (i & 15));
+            }
+        }
+    }
+    if (s->orient != mqc->lut_ctxno_zc_orient) {
+        s->orient = mqc->lut_ctxno_zc_orient;
+        for (i = 0; i < 256; ++i) {
+            /* i: bits 0 to 7 N, W, E, S, NW, NE, SW, SE */
+            const OPJ_UINT32 f =
+                ((i & 0x01) ? T1_SIGMA_N : 0) | ((i & 0x02) ? T1_SIGMA_W : 0) |
+                ((i & 0x04) ? T1_SIGMA_E : 0) | ((i & 0x08) ? T1_SIGMA_S : 0) |
+                ((i & 0x10) ? T1_SIGMA_NW : 0) | ((i & 0x20) ? T1_SIGMA_NE : 0) |
+                ((i & 0x40) ? T1_SIGMA_SW : 0) | ((i & 0x80) ? T1_SIGMA_SE : 0);
+            s->lut_zc[i] = (OPJ_BYTE)(s->orient[f] << 3);
+        }
+    }
+    /* with a stripe above and one below */
+    memset(s->sig, 0, (s->stripes + 2) * 6 * sizeof(s->sig[0]));
+    memset(s->pi, 0, (s->stripes + 2) * 6 * sizeof(s->pi[0]));
+    memset(s->mu, 0, (s->stripes + 2) * 6 * sizeof(s->mu[0]));
+    memset(s->flags, 0,
+           (s->stripes + 2) * OPJ_T1_SCAN_STRIDE * sizeof(s->flags[0]));
+    for (i = 0; i < T1_NUMCTXS; ++i) {
+        s->ctxs[i] = s->states[(mqc->dec_ctxs[i] & 0xFF) >> 1];
+    }
+    s->agg_qeval = (s->ctxs[T1_CTXNO_AGG] & s->qmask) >> 2;
+    s->agg_reciprocal = s->reciprocals[(s->ctxs[T1_CTXNO_AGG] >> 32) & 0xFF];
+}
+
+/** Decodes a segment, the MQ decoder being initialized on its data */
+static void opj_t1_scan_decode_seg(opj_t1_t *t1, opj_t1_scan_t *s,
+                                   OPJ_UINT32 numpasses, OPJ_UINT32 *passtype,
+                                   OPJ_INT32 *bpno_plus_one)
+{
+    const opj_mqc_t *mqc = &(t1->mqc);
+    OPJ_UINT32 passno;
+    s->a = (OPJ_UINT64)mqc->a << 48;
+    s->c = (OPJ_UINT64)mqc->c << 32;
+    s->ct = mqc->ct;
+    s->bp = mqc->bp;
+    s->limit = mqc->end - 7;
+    for (passno = 0; passno < numpasses && *bpno_plus_one >= 1; ++passno) {
+        const OPJ_INT32 one = 1 << *bpno_plus_one;
+        s->data = t1->data;
+        s->flagp = &s->flags[OPJ_T1_SCAN_STRIDE + 4];
+        s->planep = &s->sig[6 + 1];
+        if (*passtype == 1) {
+            s->half = one >> 1;
+            opj_t1_scan_refpass_x64(s);
+        } else {
+            s->half = one | (one >> 1);
+            if (*passtype == 0) {
+                opj_t1_scan_sigpass_x64(s);
+            } else {
+                opj_t1_scan_clnpass_x64(s);
+            }
+        }
+        if (++*passtype == 3) {
+            *passtype = 0;
+            --*bpno_plus_one;
+        }
+    }
+}
+
+#endif /* OPJ_T1_DEC_X64_ASM */
+
 static OPJ_BOOL opj_t1_decode_cblk(opj_t1_t *t1,
                                    opj_tcd_cblk_dec_t* cblk,
                                    OPJ_UINT32 orient,
@@ -2211,6 +2433,9 @@ static OPJ_BOOL opj_t1_decode_cblk(opj_t1_t *t1,
     OPJ_UINT32 cblkdataindex = 0;
     OPJ_BYTE type = T1_TYPE_MQ; /* BYPASS mode */
     OPJ_INT32* original_t1_data = NULL;
+#ifdef OPJ_T1_DEC_X64_ASM
+    opj_t1_scan_t *scan = NULL;
+#endif
 
     mqc->lut_ctxno_zc_orient = lut_ctxno_zc + (orient << 9);
 
@@ -2296,6 +2521,20 @@ static OPJ_BOOL opj_t1_decode_cblk(opj_t1_t *t1,
         t1->data = cblk->decoded_data;
     }
 
+#ifdef OPJ_T1_DEC_X64_ASM
+    if (cblksty == 0 && !check_pterm && t1->w <= 64 && t1->h <= 64 &&
+            opj_t1_scan_cpu_ok()) {
+        if (!t1->scan) {
+            t1->scan = opj_t1_scan_create(opj_mqc_dec_transitions());
+        }
+        /* the C code does without it */
+        scan = (opj_t1_scan_t*)t1->scan;
+        if (scan) {
+            opj_t1_scan_init(scan, mqc, t1->w, t1->h);
+        }
+    }
+#endif
+
     for (segno = 0; segno < cblk->real_num_segs; ++segno) {
         opj_tcd_seg_t *seg = &cblk->segs[segno];
 
@@ -2311,6 +2550,15 @@ static OPJ_BOOL opj_t1_decode_cblk(opj_t1_t *t1,
                              OPJ_COMMON_CBLK_DATA_EXTRA);
         }
         cblkdataindex += seg->len;
+
+#ifdef OPJ_T1_DEC_X64_ASM
+        if (scan) {
+            opj_t1_scan_decode_seg(t1, scan, seg->real_num_passes, &passtype,
+                                   &bpno_plus_one);
+            opq_mqc_finish_dec(mqc);
+            continue;
+        }
+#endif
 
         for (passno = 0; (passno < seg->real_num_passes) &&
                 (bpno_plus_one >= 1); ++passno) {

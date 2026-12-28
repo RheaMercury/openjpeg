@@ -78,7 +78,8 @@ endif()
 
 # x86-64 assembly of tier-1 decoding passes, in MASM syntax: MSVC x64 only.
 # t1.c uses it when OPJ_T1_DEC_X64_ASM is defined and the CPU has BMI1 and
-# BMI2, and its C code otherwise.
+# BMI2 (t1_dec_x64.asm), or AVX2, BMI1, BMI2 and LZCNT (t1_scan_x64.asm),
+# and its C code otherwise.
 option(OPJ_USE_T1_X64_ASM "Use the x86-64 assembly of tier-1 decoding passes (MSVC x64)" ON)
 if(OPJ_USE_T1_X64_ASM AND MSVC AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND
    ("${CMAKE_C_COMPILER_ARCHITECTURE_ID}" STREQUAL "x64" OR
@@ -88,6 +89,7 @@ if(OPJ_USE_T1_X64_ASM AND MSVC AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND
   set(OPENJPEG_SRCS
     ${OPENJPEG_SRCS}
     ${CMAKE_CURRENT_SOURCE_DIR}/t1_dec_x64.asm
+    ${CMAKE_CURRENT_SOURCE_DIR}/t1_scan_x64.asm
   )
 endif()
 

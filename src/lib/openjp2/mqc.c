@@ -593,6 +593,11 @@ void opq_mqc_finish_dec(opj_mqc_t *mqc)
     memcpy(mqc->end, mqc->backup, OPJ_COMMON_CBLK_DATA_EXTRA);
 }
 
+const OPJ_UINT32* opj_mqc_dec_transitions(void)
+{
+    return mqc_dec_trans;
+}
+
 void opj_mqc_resetstates(opj_mqc_t *mqc)
 {
     OPJ_UINT32 i;
