@@ -116,6 +116,25 @@ void opj_dwt97_chain_job_done(opj_dwt97_chain_t* chain);
 /** To call when the pool has no job left */
 void opj_dwt97_chain_destroy(opj_dwt97_chain_t* chain);
 
+/* With MSVC for x86-64, unless OPJ_NO_STRIP_DECODE is defined */
+#if defined(_MSC_VER) && defined(_M_X64) && !defined(_M_ARM64EC) && \
+        defined(__SSE2__) && !defined(OPJ_DWT_NO_AVX_DISPATCH) && \
+        !defined(OPJ_NO_STRIP_DECODE)
+#define OPJ_DWT97_STRIPS
+/**
+Decodes a tile from its code-blocks to the final samples of the MCT, strip by
+strip and without threads, for opj_tcd_decode_strips(), which checks that this
+can be done.
+@param tcd TCD handle
+@param p_manager the event manager
+@param p_done Set to OPJ_TRUE, unless nothing was done because the image is too
+small or there isn't enough memory
+@return OPJ_FALSE on failure
+*/
+OPJ_BOOL opj_dwt97_decode_strips(opj_tcd_t* tcd, opj_event_mgr_t* p_manager,
+                                 OPJ_BOOL* p_done);
+#endif
+
 /**
 Get the norm of a wavelet function of a subband at a specified level for the irreversible 9-7 DWT
 @param level Level of the wavelet function

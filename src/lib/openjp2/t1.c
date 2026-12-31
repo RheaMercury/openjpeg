@@ -2089,6 +2089,7 @@ static void opj_t1_clbl_decode_dwt_processor(void* user_data, opj_tls_t* tls)
 void opj_t1_decode_cblks(opj_tcd_t* tcd,
                          volatile OPJ_BOOL* pret,
                          opj_tcd_tilecomp_t* tilec,
+                         OPJ_UINT32 numres,
                          opj_tccp_t* tccp,
                          opj_event_mgr_t *p_manager,
                          opj_mutex_t* p_manager_mutex,
@@ -2104,7 +2105,7 @@ void opj_t1_decode_cblks(opj_tcd_t* tcd,
     printf("Enter opj_t1_decode_cblks()\n");
 #endif
 
-    for (resno = 0; resno < tilec->minimum_num_resolutions; ++resno) {
+    for (resno = 0; resno < numres; ++resno) {
         opj_tcd_resolution_t* res = &tilec->resolutions[resno];
 
         for (bandno = 0; bandno < res->numbands; ++bandno) {
@@ -2221,6 +2222,37 @@ void opj_t1_decode_cblks(opj_tcd_t* tcd,
 #endif
     return;
 }
+
+
+#ifdef OPJ_DWT97_STRIPS
+OPJ_BOOL opj_t1_decode_cblk_int16(opj_t1_t* t1, opj_tcd_cblk_dec_t* cblk,
+                                  OPJ_UINT32 orient, opj_event_mgr_t *p_manager,
+                                  OPJ_INT16* dst, OPJ_SIZE_T stride)
+{
+    const OPJ_INT32* src;
+    OPJ_UINT32 x, y;
+
+    if (!opj_t1_decode_cblk(t1, cblk, orient, 0, 0, p_manager, NULL, OPJ_FALSE)) {
+        return OPJ_FALSE;
+    }
+    src = t1->data;
+    for (y = 0; y < t1->h; ++y) {
+        for (x = 0; x + 16 <= t1->w; x += 16) {
+            const __m256i v = _mm256_packs_epi32(
+                                  _mm256_loadu_si256((const __m256i*)(src + x)),
+                                  _mm256_loadu_si256((const __m256i*)(src + x + 8)));
+            _mm256_storeu_si256((__m256i*)(dst + x), _mm256_permute4x64_epi64(v, 0xD8));
+        }
+        for (; x < t1->w; ++x) {
+            dst[x] = (OPJ_INT16)src[x];
+        }
+        src += t1->w;
+        dst += stride;
+    }
+    _mm256_zeroupper();
+    return OPJ_TRUE;
+}
+#endif
 
 
 #ifdef OPJ_T1_DEC_X64_ASM

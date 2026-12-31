@@ -182,6 +182,11 @@ static OPJ_BOOL opj_tcd_dc_level_shift_decode(opj_tcd_t *p_tcd,
         OPJ_UINT32 first_compno);
 
 
+#ifdef OPJ_DWT97_STRIPS
+static OPJ_BOOL opj_tcd_decode_strips(opj_tcd_t *p_tcd,
+                                      opj_event_mgr_t *p_manager, OPJ_BOOL* p_done);
+#endif
+
 static OPJ_BOOL opj_tcd_dc_level_shift_encode(opj_tcd_t *p_tcd);
 
 static OPJ_BOOL opj_tcd_mct_encode(opj_tcd_t *p_tcd);
@@ -1568,6 +1573,9 @@ OPJ_BOOL opj_tcd_decode_tile(opj_tcd_t *p_tcd,
     OPJ_UINT32 compno;
     /* the components from which the DC level shift remains to be done */
     OPJ_UINT32 l_dc_first_compno = 0;
+#ifdef OPJ_DWT97_STRIPS
+    OPJ_BOOL l_done = OPJ_FALSE;
+#endif
 
     p_tcd->tcd_tileno = p_tile_no;
     p_tcd->tcp = &(p_tcd->cp->tcps[p_tile_no]);
@@ -1725,6 +1733,16 @@ OPJ_BOOL opj_tcd_decode_tile(opj_tcd_t *p_tcd,
         return OPJ_FALSE;
     }
     /* FIXME _ProfStop(PGROUP_T2); */
+
+#ifdef OPJ_DWT97_STRIPS
+    /* All the steps below in one, when that can be done */
+    if (! opj_tcd_decode_strips(p_tcd, p_manager, &l_done)) {
+        return OPJ_FALSE;
+    }
+    if (l_done) {
+        return opj_tcd_dc_level_shift_decode(p_tcd, p_tcd->tcp->mct ? 3 : 0);
+    }
+#endif
 
     /*------------------TIER1-----------------*/
 
@@ -2086,7 +2104,8 @@ static OPJ_BOOL opj_tcd_t1_decode(opj_tcd_t *p_tcd, opj_event_mgr_t *p_manager)
             /* for it not to start before all the jobs are submitted */
             opj_dwt97_chain_add_job(l_tile_comp->dwt_chain);
         }
-        opj_t1_decode_cblks(p_tcd, &ret, l_tile_comp, l_tccp,
+        opj_t1_decode_cblks(p_tcd, &ret, l_tile_comp,
+                            l_tile_comp->minimum_num_resolutions, l_tccp,
                             p_manager, p_manager_mutex, check_pterm,
                             l_tile_comp->dwt_chain);
         if (l_tile_comp->dwt_chain) {
@@ -2385,6 +2404,101 @@ static OPJ_BOOL opj_tcd_mct_dc_level_shift_decode_real(opj_tcd_t *p_tcd,
     }
     opj_thread_pool_wait_completion(p_tcd->thread_pool, 0);
     return OPJ_TRUE;
+}
+#endif
+
+#ifdef OPJ_DWT97_STRIPS
+void opj_tcd_finish_rows(opj_tcd_t *p_tcd, OPJ_UINT32 p_first, OPJ_UINT32 p_end)
+{
+    const opj_tcd_tilecomp_t * l_comps = p_tcd->tcd_image->tiles->comps;
+    const OPJ_SIZE_T l_width = (OPJ_SIZE_T)l_comps->resolutions[
+                                   l_comps->minimum_num_resolutions - 1].x1;
+    opj_tcd_mct_dc_job_t job;
+    OPJ_UINT32 c;
+
+    if (p_tcd->tcp->mct == 0) {
+        return;
+    }
+    /* unsigned samples of 8 bits */
+    for (c = 0; c < 3; ++c) {
+        job.ptr[c] = l_comps[c].data + p_first * l_width;
+        job.min[c] = 0;
+        job.max[c] = 255;
+        job.shift[c] = p_tcd->tcp->tccps[c].m_dc_level_shift;
+        job.lo[c] = (OPJ_FLOAT32)(job.min[c] - job.shift[c]);
+        job.hi[c] = (OPJ_FLOAT32)(job.max[c] - job.shift[c]);
+    }
+    job.n = (p_end - p_first) * l_width;
+    opj_tcd_mct_dc_func(&job, NULL);
+}
+
+/* The environment variable OPJ_STRIP_DECODE set to 0 turns the strips off, for */
+/* tests. Read once: threads that get here together find the same value */
+static OPJ_BOOL opj_tcd_strips_enabled(void)
+{
+    static volatile int state = 0; /* 0 not known yet, 1 on, 2 off */
+    int s = state;
+    if (s == 0) {
+        const char* str = getenv("OPJ_STRIP_DECODE");
+        s = str && strcmp(str, "0") == 0 ? 2 : 1;
+        state = s;
+    }
+    return s == 1;
+}
+
+/* Without threads, does all that follows the tier-2 decoding strip by strip, but */
+/* for the DC level shift of the components without MCT, and sets *p_done. Only */
+/* for lossy images of 8 bits in one tile, as those of Second Life: does nothing */
+/* for others. The samples are the same. */
+static OPJ_BOOL opj_tcd_decode_strips(opj_tcd_t *p_tcd,
+                                      opj_event_mgr_t *p_manager, OPJ_BOOL* p_done)
+{
+    const opj_tcd_tile_t * l_tile = p_tcd->tcd_image->tiles;
+    OPJ_UINT32 compno, resno, bandno, precno, cblkno;
+
+    if (!opj_tcd_strips_enabled() || !opj_tcd_avx2_ok() ||
+            opj_thread_pool_get_thread_count(p_tcd->thread_pool) > 1 ||
+            !p_tcd->whole_tile_decoding || p_tcd->used_component != NULL ||
+            p_tcd->cp->tw * p_tcd->cp->th != 1 || p_tcd->tcp->mct > 1 ||
+            (p_tcd->tcp->mct == 1 && l_tile->numcomps < 3)) {
+        return OPJ_TRUE;
+    }
+    for (compno = 0; compno < l_tile->numcomps; ++compno) {
+        const opj_tcd_tilecomp_t* l_comp0 = l_tile->comps;
+        const opj_tcd_tilecomp_t* l_tile_comp = l_tile->comps + compno;
+        const opj_tccp_t* l_tccp = p_tcd->tcp->tccps + compno;
+        const opj_image_comp_t* l_img_comp = p_tcd->image->comps + compno;
+
+        if (l_tccp->qmfbid != 0 || l_tccp->cblksty != 0 || l_tccp->roishift != 0 ||
+                l_tccp->cblkw > 6 || l_tccp->cblkh > 6 ||
+                /* MCT markers can set any value */
+                l_tccp->m_dc_level_shift != 128 ||
+                l_img_comp->prec != 8 || l_img_comp->sgnd ||
+                l_tile_comp->x0 != 0 || l_tile_comp->y0 != 0 ||
+                l_tile_comp->x1 != l_comp0->x1 || l_tile_comp->y1 != l_comp0->y1 ||
+                l_tile_comp->numresolutions != l_comp0->numresolutions ||
+                l_tile_comp->minimum_num_resolutions != l_comp0->minimum_num_resolutions ||
+                /* no level may be left out of the DWT */
+                l_img_comp->resno_decoded + 1 != l_tile_comp->minimum_num_resolutions) {
+            return OPJ_TRUE;
+        }
+        for (resno = 0; resno < l_tile_comp->minimum_num_resolutions; ++resno) {
+            const opj_tcd_resolution_t* l_res = l_tile_comp->resolutions + resno;
+            for (bandno = 0; bandno < l_res->numbands; ++bandno) {
+                for (precno = 0; precno < l_res->pw * l_res->ph; ++precno) {
+                    const opj_tcd_precinct_t* l_prec = l_res->bands[bandno].precincts + precno;
+                    for (cblkno = 0; cblkno < l_prec->cw * l_prec->ch; ++cblkno) {
+                        const opj_tcd_cblk_dec_t* l_cblk = l_prec->cblks.dec + cblkno;
+                        /* decoded_data: already decoded, for a part of the image */
+                        if (l_cblk->numbps > OPJ_T1_INT16_BPS || l_cblk->decoded_data) {
+                            return OPJ_TRUE;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return opj_dwt97_decode_strips(p_tcd, p_manager, p_done);
 }
 #endif
 

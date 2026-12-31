@@ -476,6 +476,10 @@ OPJ_BOOL opj_tcd_copy_tile_data(opj_tcd_t *p_tcd,
  */
 OPJ_BOOL opj_alloc_tile_component_data(opj_tcd_tilecomp_t *l_tilec);
 
+/** The inverse irreversible MCT, if any, and the DC level shift of its components,
+for the rows p_first to p_end - 1. Only for opj_dwt97_decode_strips() */
+void opj_tcd_finish_rows(opj_tcd_t *p_tcd, OPJ_UINT32 p_first, OPJ_UINT32 p_end);
+
 /** Returns whether a sub-band is empty (i.e. whether it has a null area)
  * @param band Sub-band handle.
  * @return OPJ_TRUE whether the sub-band is empty.
