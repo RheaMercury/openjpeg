@@ -254,6 +254,7 @@ static unsigned int __stdcall opj_thread_callback_adapter(void *info)
 opj_thread_t* opj_thread_create(opj_thread_fn thread_fn, void* user_data)
 {
     opj_thread_t* thread;
+    int priority;
 
     assert(thread_fn);
 
@@ -270,6 +271,16 @@ opj_thread_t* opj_thread_create(opj_thread_fn thread_fn, void* user_data)
     if (thread->hThread == NULL) {
         opj_free(thread);
         return NULL;
+    }
+    /* A thread that decodes in the background doesn't start others at normal */
+    /* priority: Windows doesn't hand the priority down, Linux does */
+    priority = GetThreadPriority(GetCurrentThread());
+    if (priority < THREAD_PRIORITY_NORMAL) {
+        if (priority < THREAD_PRIORITY_LOWEST && priority > THREAD_PRIORITY_IDLE) {
+            /* THREAD_MODE_BACKGROUND_BEGIN: not a value that can be set */
+            priority = THREAD_PRIORITY_LOWEST;
+        }
+        SetThreadPriority(thread->hThread, priority);
     }
     return thread;
 }
