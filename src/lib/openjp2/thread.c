@@ -835,9 +835,10 @@ static opj_worker_thread_job_t* opj_thread_pool_get_next_job(
     }
 }
 
-OPJ_BOOL opj_thread_pool_submit_job(opj_thread_pool_t* tp,
-                                    opj_job_fn job_fn,
-                                    void* user_data)
+static OPJ_BOOL opj_thread_pool_submit(opj_thread_pool_t* tp,
+                                       opj_job_fn job_fn,
+                                       void* user_data,
+                                       OPJ_BOOL limit_queue)
 {
     opj_worker_thread_job_t* job;
     opj_job_list_t* item;
@@ -863,11 +864,13 @@ OPJ_BOOL opj_thread_pool_submit_job(opj_thread_pool_t* tp,
 
     opj_mutex_lock(tp->mutex);
 
-    tp->signaling_threshold = 100 * tp->worker_threads_count;
-    while (tp->pending_jobs_count > tp->signaling_threshold) {
-        /* printf("%d jobs enqueued. Waiting\n", tp->pending_jobs_count); */
-        opj_cond_wait(tp->cond, tp->mutex);
-        /* printf("...%d jobs enqueued.\n", tp->pending_jobs_count); */
+    if (limit_queue) {
+        tp->signaling_threshold = 100 * tp->worker_threads_count;
+        while (tp->pending_jobs_count > tp->signaling_threshold) {
+            /* printf("%d jobs enqueued. Waiting\n", tp->pending_jobs_count); */
+            opj_cond_wait(tp->cond, tp->mutex);
+            /* printf("...%d jobs enqueued.\n", tp->pending_jobs_count); */
+        }
     }
 
     item->next = tp->job_queue;
@@ -900,6 +903,20 @@ OPJ_BOOL opj_thread_pool_submit_job(opj_thread_pool_t* tp,
     }
 
     return OPJ_TRUE;
+}
+
+OPJ_BOOL opj_thread_pool_submit_job(opj_thread_pool_t* tp,
+                                    opj_job_fn job_fn,
+                                    void* user_data)
+{
+    return opj_thread_pool_submit(tp, job_fn, user_data, OPJ_TRUE);
+}
+
+OPJ_BOOL opj_thread_pool_submit_next_job(opj_thread_pool_t* tp,
+        opj_job_fn job_fn,
+        void* user_data)
+{
+    return opj_thread_pool_submit(tp, job_fn, user_data, OPJ_FALSE);
 }
 
 void opj_thread_pool_wait_completion(opj_thread_pool_t* tp,

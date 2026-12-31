@@ -2075,14 +2075,35 @@ static OPJ_BOOL opj_tcd_t1_decode(opj_tcd_t *p_tcd, opj_event_mgr_t *p_manager)
             continue;
         }
 
+        if (p_tcd->whole_tile_decoding && l_tccp->qmfbid == 0 &&
+                opj_thread_pool_get_thread_count(p_tcd->thread_pool) > 1) {
+            /* If that fails, opj_tcd_dwt_decode() does it */
+            l_tile_comp->dwt_chain = opj_dwt97_chain_create(p_tcd->thread_pool,
+                                     l_tile_comp,
+                                     p_tcd->image->comps[compno].resno_decoded + 1, &ret);
+        }
+        if (l_tile_comp->dwt_chain) {
+            /* for it not to start before all the jobs are submitted */
+            opj_dwt97_chain_add_job(l_tile_comp->dwt_chain);
+        }
         opj_t1_decode_cblks(p_tcd, &ret, l_tile_comp, l_tccp,
-                            p_manager, p_manager_mutex, check_pterm);
+                            p_manager, p_manager_mutex, check_pterm,
+                            l_tile_comp->dwt_chain);
+        if (l_tile_comp->dwt_chain) {
+            opj_dwt97_chain_job_done(l_tile_comp->dwt_chain);
+        }
         if (!ret) {
             break;
         }
     }
 
     opj_thread_pool_wait_completion(p_tcd->thread_pool, 0);
+    for (compno = 0; compno < l_tile->numcomps; ++compno) {
+        l_tile_comp = l_tile->comps + compno;
+        l_tile_comp->dwt_done = l_tile_comp->dwt_chain != NULL;
+        opj_dwt97_chain_destroy(l_tile_comp->dwt_chain);
+        l_tile_comp->dwt_chain = NULL;
+    }
     if (p_manager_mutex) {
         opj_mutex_destroy(p_manager_mutex);
     }
@@ -2109,7 +2130,7 @@ static OPJ_BOOL opj_tcd_dwt_decode(opj_tcd_t *p_tcd)
                                  l_img_comp->resno_decoded + 1)) {
                 return OPJ_FALSE;
             }
-        } else {
+        } else if (!l_tile_comp->dwt_done) {
             if (! opj_dwt_decode_real(p_tcd, l_tile_comp,
                                       l_img_comp->resno_decoded + 1)) {
                 return OPJ_FALSE;
