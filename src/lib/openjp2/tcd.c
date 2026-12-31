@@ -2199,63 +2199,31 @@ static __declspec(noinline) OPJ_SIZE_T opj_tcd_mct_dc_avx2(
 }
 #endif
 
-/* The inverse irreversible MCT of opj_mct_decode_real() and the DC level */
-/* shift of opj_tcd_dc_level_shift_decode() of the first 3 components, in */
-/* one pass over the samples instead of two, when the latter has nothing */
-/* else to do (no stride) and takes its SSE2 code path. The operations */
-/* are the same, in the same order, so the results are identical. */
-/* Returns OPJ_FALSE, having done nothing, when it does not apply. */
-static OPJ_BOOL opj_tcd_mct_dc_level_shift_decode_real(opj_tcd_t *p_tcd,
-        OPJ_SIZE_T n)
+/* A range of samples of opj_tcd_mct_dc_level_shift_decode_real() */
+typedef struct {
+    OPJ_INT32* ptr[3];
+    OPJ_INT32 min[3], max[3], shift[3];
+    OPJ_FLOAT32 lo[3], hi[3];
+    OPJ_SIZE_T n;
+} opj_tcd_mct_dc_job_t;
+
+static void opj_tcd_mct_dc_func(void* user_data, opj_tls_t* tls)
 {
-    opj_tcd_tile_t * l_tile = p_tcd->tcd_image->tiles;
-    OPJ_INT32* l_ptr[3];
-    OPJ_INT32 l_min[3], l_max[3], l_shift[3];
-    OPJ_FLOAT32 l_lo[3], l_hi[3];
+    opj_tcd_mct_dc_job_t* job = (opj_tcd_mct_dc_job_t*) user_data;
+    OPJ_INT32** l_ptr = job->ptr;
+    const OPJ_INT32* l_min = job->min;
+    const OPJ_INT32* l_max = job->max;
+    const OPJ_INT32* l_shift = job->shift;
+    const OPJ_FLOAT32* l_lo = job->lo;
+    const OPJ_FLOAT32* l_hi = job->hi;
+    const OPJ_SIZE_T n = job->n;
     OPJ_UINT32 c;
     OPJ_SIZE_T i;
     __m128 vrv, vgu, vgv, vbu;
     __m128 vlo0, vlo1, vlo2, vhi0, vhi1, vhi2;
     __m128i vsh0, vsh1, vsh2;
 
-    if (p_tcd->used_component != NULL || n == 0) {
-        return OPJ_FALSE;
-    }
-    for (c = 0; c < 3; ++c) {
-        const opj_tcd_tilecomp_t* l_tile_comp = l_tile->comps + c;
-        const opj_tccp_t* l_tccp = p_tcd->tcp->tccps + c;
-        const opj_image_comp_t* l_img_comp = p_tcd->image->comps + c;
-        const opj_tcd_resolution_t* l_res = l_tile_comp->resolutions +
-                                            l_img_comp->resno_decoded;
-        const opj_tcd_resolution_t* l_full = l_tile_comp->resolutions +
-                                             l_tile_comp->minimum_num_resolutions - 1;
-        OPJ_INT64 l_lo64, l_hi64;
-        /* what opj_tcd_dc_level_shift_decode() would do: the same samples */
-        /* (no stride), and its SSE2 code path */
-        if (l_tccp->qmfbid != 0 || l_img_comp->prec == 0 ||
-                l_img_comp->prec > 31 ||
-                l_res->x1 - l_res->x0 != l_full->x1 - l_full->x0 ||
-                (OPJ_SIZE_T)(l_res->x1 - l_res->x0) *
-                (OPJ_SIZE_T)(l_res->y1 - l_res->y0) != n) {
-            return OPJ_FALSE;
-        }
-        if (l_img_comp->sgnd) {
-            l_min[c] = -(1 << (l_img_comp->prec - 1));
-            l_max[c] = (1 << (l_img_comp->prec - 1)) - 1;
-        } else {
-            l_min[c] = 0;
-            l_max[c] = (OPJ_INT32)((1U << l_img_comp->prec) - 1);
-        }
-        l_shift[c] = l_tccp->m_dc_level_shift;
-        l_lo64 = (OPJ_INT64)l_min[c] - l_shift[c];
-        l_hi64 = (OPJ_INT64)l_max[c] - l_shift[c];
-        if (!(l_lo64 >= -(1 << 24) && l_hi64 <= (1 << 24))) {
-            return OPJ_FALSE;
-        }
-        l_lo[c] = (OPJ_FLOAT32)l_lo64;
-        l_hi[c] = (OPJ_FLOAT32)l_hi64;
-        l_ptr[c] = l_tile_comp->data;
-    }
+    (void)tls;
 
 #ifdef OPJ_TCD_AVX2_MCT
     if (opj_tcd_avx2_ok()) {
@@ -2318,6 +2286,83 @@ static OPJ_BOOL opj_tcd_mct_dc_level_shift_decode_real(opj_tcd_t *p_tcd,
             }
         }
     }
+}
+
+/* The inverse irreversible MCT of opj_mct_decode_real() and the DC level */
+/* shift of opj_tcd_dc_level_shift_decode() of the first 3 components, in */
+/* one pass over the samples instead of two, when the latter has nothing */
+/* else to do (no stride) and takes its SSE2 code path. The operations */
+/* are the same, in the same order, so the results are identical. */
+/* Returns OPJ_FALSE, having done nothing, when it does not apply. */
+static OPJ_BOOL opj_tcd_mct_dc_level_shift_decode_real(opj_tcd_t *p_tcd,
+        OPJ_SIZE_T n)
+{
+    enum { MAX_JOBS = 32, MIN_SAMPLES = 32768 };
+    opj_tcd_tile_t * l_tile = p_tcd->tcd_image->tiles;
+    opj_tcd_mct_dc_job_t job, jobs[MAX_JOBS];
+    OPJ_SIZE_T step, first;
+    OPJ_UINT32 c, i;
+
+    if (p_tcd->used_component != NULL || n == 0) {
+        return OPJ_FALSE;
+    }
+    for (c = 0; c < 3; ++c) {
+        const opj_tcd_tilecomp_t* l_tile_comp = l_tile->comps + c;
+        const opj_tccp_t* l_tccp = p_tcd->tcp->tccps + c;
+        const opj_image_comp_t* l_img_comp = p_tcd->image->comps + c;
+        const opj_tcd_resolution_t* l_res = l_tile_comp->resolutions +
+                                            l_img_comp->resno_decoded;
+        const opj_tcd_resolution_t* l_full = l_tile_comp->resolutions +
+                                             l_tile_comp->minimum_num_resolutions - 1;
+        OPJ_INT64 l_lo64, l_hi64;
+        /* what opj_tcd_dc_level_shift_decode() would do: the same samples */
+        /* (no stride), and its SSE2 code path */
+        if (l_tccp->qmfbid != 0 || l_img_comp->prec == 0 ||
+                l_img_comp->prec > 31 ||
+                l_res->x1 - l_res->x0 != l_full->x1 - l_full->x0 ||
+                (OPJ_SIZE_T)(l_res->x1 - l_res->x0) *
+                (OPJ_SIZE_T)(l_res->y1 - l_res->y0) != n) {
+            return OPJ_FALSE;
+        }
+        if (l_img_comp->sgnd) {
+            job.min[c] = -(1 << (l_img_comp->prec - 1));
+            job.max[c] = (1 << (l_img_comp->prec - 1)) - 1;
+        } else {
+            job.min[c] = 0;
+            job.max[c] = (OPJ_INT32)((1U << l_img_comp->prec) - 1);
+        }
+        job.shift[c] = l_tccp->m_dc_level_shift;
+        l_lo64 = (OPJ_INT64)job.min[c] - job.shift[c];
+        l_hi64 = (OPJ_INT64)job.max[c] - job.shift[c];
+        if (!(l_lo64 >= -(1 << 24) && l_hi64 <= (1 << 24))) {
+            return OPJ_FALSE;
+        }
+        job.lo[c] = (OPJ_FLOAT32)l_lo64;
+        job.hi[c] = (OPJ_FLOAT32)l_hi64;
+        job.ptr[c] = l_tile_comp->data;
+    }
+
+    /* Each thread does a range of samples */
+    step = n / (OPJ_SIZE_T)opj_int_clamp(opj_thread_pool_get_thread_count(
+            p_tcd->thread_pool), 1, MAX_JOBS) + 1;
+    if (step < MIN_SAMPLES) {
+        step = MIN_SAMPLES;
+    }
+    step = (step + 15U) & ~(OPJ_SIZE_T)15U;
+    for (i = 0, first = 0; first < n; ++i, first += step) {
+        jobs[i] = job;
+        for (c = 0; c < 3; ++c) {
+            jobs[i].ptr[c] += first;
+        }
+        jobs[i].n = n - first < step ? n - first : step;
+        /* the last range is for this thread */
+        if (n - first <= step ||
+                !opj_thread_pool_submit_job(p_tcd->thread_pool, opj_tcd_mct_dc_func,
+                                            &jobs[i])) {
+            opj_tcd_mct_dc_func(&jobs[i], NULL);
+        }
+    }
+    opj_thread_pool_wait_completion(p_tcd->thread_pool, 0);
     return OPJ_TRUE;
 }
 #endif
